@@ -22,10 +22,6 @@ permissions:
 
 jobs:
   build:
-    # nxnative needs the Xcode 27.2 / iOS 27 SDK (CMMotionManager.deviceMotionBody,
-    # and the Metal toolchain the shaders were tested with: Metal 32023.922).
-    # macos-latest still resolves to an older image, so pin the macOS 27 image
-    # explicitly.
     runs-on: xcode-27
     timeout-minutes: 360
 
@@ -49,9 +45,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # nxnative's dmsh_chain.lock requires Metal 32023.922, which ships
-          # with Xcode 27.2 (Xcode 27.1 has 32023.921 and is rejected).
-          # The app may be named in several ways depending on the image.
           XCODE_APP=""
           for candidate in \
             /Applications/Xcode_27.2.app \
@@ -94,11 +87,6 @@ jobs:
           echo "=== Disk space before cleanup ==="
           df -h "$RUNNER_TEMP"
 
-          echo "=== Largest directories (diagnostics) ==="
-          sudo du -xhd1 /Applications /Library "$HOME" 2>/dev/null \
-            | sort -h | tail -25 || true
-
-          # Remove every Xcode except the one selected in the previous step.
           SELECTED="$(xcode-select -p | sed 's|/Contents/Developer$||')"
           SELECTED_REAL="$(cd "$SELECTED" && pwd -P)"
           echo "Keeping Xcode: $SELECTED_REAL"
@@ -111,7 +99,6 @@ jobs:
             fi
           done
 
-          # Android SDK and other toolchains this build does not use.
           for dir in \
             "${ANDROID_HOME:-}" \
             "${ANDROID_SDK_ROOT:-}" \
@@ -151,9 +138,6 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
-      # FIX: zbic was missing, and capstone must stay on 5.x (the build
-      # rejects capstone 6). Quotes around the capstone spec stop bash from
-      # treating ">" as a redirect.
       - name: Install dependencies
         shell: bash
         run: |
@@ -163,7 +147,6 @@ jobs:
           python -m pip install \
             lz4 "capstone>=5,<6" fonttools zbic backports.zstd gdown
 
-      # Fail fast here instead of after the long download and extract.
       - name: Verify Python modules
         shell: bash
         run: |
@@ -195,9 +178,6 @@ jobs:
             local cookie_jar
             local curl_status
 
-            # OneDrive/SharePoint sharing links set cookies during the
-            # redirect chain; without a cookie jar curl lands on the
-            # sign-in page (HTTP 200 + HTML) instead of the file.
             cookie_jar="$(mktemp)"
 
             EFFECTIVE_URL=""
@@ -437,7 +417,7 @@ jobs:
           echo "Disk space after download:"
           df -h "$RUNNER_TEMP"
 
-      - name: Extract RAR archives or accept direct game packages
+      - name: Extract archives or accept direct game packages
         shell: bash
         run: |
           set -euo pipefail
@@ -456,9 +436,11 @@ jobs:
           package_extensions = {
               ".nsp", ".xci", ".nsz", ".xcz"
           }
-          rar_signatures = (
+          archive_signatures = (
               b"Rar!\x1a\x07\x00",
               b"Rar!\x1a\x07\x01\x00",
+              b"PK\x03\x04",
+              b"7z\xbc\xaf\x27\x1c",
           )
 
           def validate_package(path):
@@ -486,8 +468,6 @@ jobs:
                   )
 
               validate_package(source)
-              # Move instead of copy: the packages are very large and the
-              # runner disk is small.
               shutil.move(str(source), str(target))
 
               print(
@@ -505,16 +485,16 @@ jobs:
               with source.open("rb") as f:
                   signature = f.read(8)
 
-              is_rar = any(
+              is_archive = any(
                   signature.startswith(magic)
-                  for magic in rar_signatures
+                  for magic in archive_signatures
               )
 
-              if is_rar:
+              if is_archive:
                   extract_dir = work / f"extracted-{label}"
                   extract_dir.mkdir(parents=True, exist_ok=True)
 
-                  print(f"{label}: RAR archive detected; extracting.")
+                  print(f"{label}: Archive detected; extracting.")
 
                   subprocess.run(
                       [
@@ -535,18 +515,17 @@ jobs:
                   if not packages:
                       raise SystemExit(
                           f"No NSP/XCI/NSZ/XCZ packages found "
-                          f"in the {label} RAR archive."
+                          f"in the {label} archive."
                       )
 
                   for package in packages:
                       add_package(package, label)
 
-                  # The archive is no longer needed; free the space.
                   source.unlink()
 
               else:
                   print(
-                      f"{label}: not a RAR archive; "
+                      f"{label}: not an archive; "
                       "checking as a direct package."
                   )
 
@@ -556,8 +535,8 @@ jobs:
                       extension = ".xci"
                   else:
                       raise SystemExit(
-                          f"{label} is not a recognized RAR archive "
-                          "or direct NSP/XCI package. "
+                          f"{label} is not a recognized archive "
+                          "(RAR/ZIP/7z) or direct NSP/XCI package. "
                           "Direct downloads must be NSP or XCI files."
                       )
 
@@ -733,17 +712,6 @@ jobs:
 
           python "$CHAIN_SCRIPT" --header
 
-      # Shader compilation for a large game (Dragon Quest VII: 62,901 shaders,
-      # ~7 h) can exceed GitHub's hard 6 h job limit. dmsh_build reuses an
-      # existing shader cache, so persist it across runs: a cancelled run
-      # keeps whatever it compiled, and the next run resumes from there.
-      # After enough runs the cache is complete and the build finishes.
-      # restore-only here; the matching save step runs after the build with
-      # `if: always()`, so progress is kept even when the build step fails
-      # or hits its time budget (actions/cache@v4 only saves on success).
-      # "metal922" keeps caches from different Metal compilers apart; DM_GAME (the
-      # title ID, set by the detect step) keeps each game's cache separate, since
-      # nxnative refuses a cache that belongs to another game.
       - name: Restore shader cache
         id: shader_cache
         uses: actions/cache/restore@v4
@@ -767,18 +735,10 @@ jobs:
           echo "Disk space before build:"
           df -h "$RUNNER_TEMP"
 
-          # Shader compilation parallelism. dmsh_build.py defaults J to 8.
-          # This runner reports only 3 logical cores, but each shader compile
-          # mixes CPU and process/IO wait, so a little over-subscription helps
-          # overlap it. Use ~2x the core count; override with DMSH_JOBS.
           CORES="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 3)"
           export J="${DMSH_JOBS:-$((CORES * 2))}"
           echo "Shader build concurrency J=$J (runner has $CORES logical cores)"
 
-          # Seed the build's shader cache from the persisted one (if any), so
-          # dmsh_build recompiles only shaders not yet done. The build folder
-          # lives under $GAME_DIR once extraction has run; create the target
-          # and copy the restored cache into place before the build starts.
           BUILD_CACHE="$GAME_DIR/${DM_GAME}_build/shader/cache"
           if [[ -d "$CACHE_DIR" ]]; then
             echo "Restoring shader cache ($(du -sh "$CACHE_DIR" | cut -f1)) into the build folder"
@@ -788,10 +748,6 @@ jobs:
             echo "No shader cache to restore (first run or cache miss)."
           fi
 
-          # Always copy the compiled shader cache back out before the job
-          # ends, so a run cancelled at the 6 h limit still persists its
-          # progress for actions/cache to save. The trap fires on normal exit
-          # and on the SIGTERM GitHub sends when it cancels the job.
           SYNCED=0
           sync_cache() {
             [[ "$SYNCED" -eq 1 ]] && return 0
@@ -799,9 +755,6 @@ jobs:
             if [[ -d "$BUILD_CACHE" ]]; then
               echo "Syncing shader cache back to $CACHE_DIR"
               mkdir -p "$CACHE_DIR"
-              # Prefer hardlink clones (-al) so the sync is near-instant and
-              # does not double the disk usage of a multi-GB cache; fall back
-              # to a plain copy if the two paths are on different volumes.
               cp -al "$BUILD_CACHE/." "$CACHE_DIR/" 2>/dev/null \
                 || cp -a "$BUILD_CACHE/." "$CACHE_DIR/" 2>/dev/null \
                 || true
@@ -810,8 +763,6 @@ jobs:
           }
           trap 'sync_cache' EXIT TERM
 
-          # Keep the game files (RomFS) out of the IPA so it stays small
-          # enough to install. The switch differs between nxnative versions.
           EXTRA_ARGS=()
           HELP="$(python scripts/build_ipa_from_nsp.py --help 2>&1 || true)"
           if grep -q -- '--romfs' <<< "$HELP" && grep -q 'separate' <<< "$HELP"; then
@@ -824,17 +775,6 @@ jobs:
             echo "::warning::This nxnative version has no option to keep the RomFS out of the IPA; the IPA will contain the game files."
           fi
 
-          # Stop the build gracefully well before GitHub's 6 h hard limit so
-          # the shader cache can be copied out in full and persisted. If the
-          # build is still going at this point it is interrupted; the shader
-          # cache keeps what was compiled, and the next run resumes. The
-          # earlier steps (download ~13 GB, extract, rewrite, shader split)
-          # take roughly an hour, so leave a wide margin: 16,200 s = 4 h 30 m,
-          # which still leaves well over an hour under the 6 h job cap for the
-          # cache sync and the actions/cache post-step upload.
-          # macOS has no GNU `timeout`, so enforce the budget ourselves: run
-          # the build in the background and poll, killing it (and giving the
-          # trap a chance to sync the cache) if it runs past the budget.
           BUILD_BUDGET="${BUILD_BUDGET_SECONDS:-16200}"
           set +e
           python scripts/build_ipa_from_nsp.py \
@@ -851,7 +791,6 @@ jobs:
               echo "Build budget of ${BUILD_BUDGET}s reached; stopping the build to save the shader cache."
               TIMED_OUT=1
               kill -TERM "$BUILD_PID" 2>/dev/null
-              # give it a moment to exit, then force it
               for _ in $(seq 1 30); do kill -0 "$BUILD_PID" 2>/dev/null || break; sleep 1; done
               kill -KILL "$BUILD_PID" 2>/dev/null
               break
@@ -880,13 +819,11 @@ jobs:
           echo "IPA successfully created: $OUTPUT"
           ls -lh "$OUTPUT"
 
-          # Show how this version copies the game files to a phone.
           if [[ -f scripts/push_romfs.sh ]]; then
             echo "=== scripts/push_romfs.sh (first 80 lines) ==="
             sed -n '1,80p' scripts/push_romfs.sh
           fi
 
-          # Find the RomFS image the app reads from Documents/romfs.img.
           IMG=""
           for root in "$GAME_DIR"/*_build/extract "$GAME_DIR"; do
             if [[ -d "$root" ]]; then
